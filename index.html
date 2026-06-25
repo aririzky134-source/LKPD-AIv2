@@ -1,0 +1,823 @@
+import React, { useState, useEffect } from 'react';
+import { initializeApp } from 'firebase/app';
+import { 
+  getAuth, 
+  signInAnonymously, 
+  signInWithCustomToken, 
+  onAuthStateChanged 
+} from 'firebase/auth';
+import { 
+  getFirestore, 
+  collection, 
+  doc, 
+  setDoc, 
+  deleteDoc, 
+  onSnapshot 
+} from 'firebase/firestore';
+
+// --- INITIALIZE FIREBASE CONFIG ---
+const firebaseConfig = typeof __firebase_config !== 'undefined' 
+  ? JSON.parse(__firebase_config) 
+  : {
+      apiKey: "mock-api-key",
+      authDomain: "mock-auth-domain",
+      projectId: "mock-project-id",
+      storageBucket: "mock-storage-bucket",
+      messagingSenderId: "mock-sender-id",
+      appId: "mock-app-id"
+    };
+
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'lkpd-ai-maker-pro';
+
+// Presets for Subject, Grade, and Time Allocation
+const subjectPresets = [
+  "Ilmu Pengetahuan Alam (IPA)", 
+  "Ilmu Pengetahuan Sosial (IPS)", 
+  "Matematika", 
+  "Bahasa Indonesia", 
+  "Bahasa Inggris", 
+  "Pendidikan Pancasila (PPKn)", 
+  "Pendidikan Agama Islam (PAI)", 
+  "Informatika", 
+  "Seni Budaya"
+];
+
+const gradePresets = [
+  "SD - Kelas I / Ganjil",
+  "SD - Kelas I / Genap",
+  "SD - Kelas II / Ganjil",
+  "SD - Kelas II / Genap",
+  "SD - Kelas III / Ganjil",
+  "SD - Kelas III / Genap",
+  "SD - Kelas IV / Ganjil",
+  "SD - Kelas IV / Genap",
+  "SD - Kelas V / Ganjil",
+  "SD - Kelas V / Genap",
+  "SD - Kelas VI / Ganjil",
+  "SD - Kelas VI / Genap",
+  "SMP - Kelas VII / Ganjil",
+  "SMP - Kelas VII / Genap",
+  "SMP - Kelas VIII / Ganjil",
+  "SMP - Kelas VIII / Genap",
+  "SMP - Kelas IX / Ganjil",
+  "SMP - Kelas IX / Genap",
+  "SMA/SMK - Kelas X / Ganjil",
+  "SMA/SMK - Kelas X / Genap",
+  "SMA/SMK - Kelas XI / Ganjil",
+  "SMA/SMK - Kelas XI / Genap",
+  "SMA/SMK - Kelas XII / Ganjil",
+  "SMA/SMK - Kelas XII / Genap"
+];
+
+const timePresets = [
+  "1 x 40 Menit", 
+  "2 x 40 Menit", 
+  "3 x 40 Menit", 
+  "2 x 45 Menit", 
+  "3 x 45 Menit", 
+  "2 JP (Jam Pelajaran)", 
+  "4 JP (Jam Pelajaran)"
+];
+
+const learningModelPresets = [
+  { id: 'merdeka', label: 'Kurikulum Merdeka (Umum)' },
+  { id: 'kontekstual', label: 'Pembelajaran Kontekstual' },
+  { id: 'pbl', label: 'Problem-Based Learning (PBL)' },
+  { id: 'pjbl', label: 'Project-Based Learning (PjBL)' },
+  { id: 'discovery', label: 'Discovery / Inquiry Learning' }
+];
+
+export default function App() {
+  // --- AUTH STATES ---
+  const [user, setUser] = useState(null);
+  const [loginForm, setLoginForm] = useState({ name: '', email: '', accessCode: '' });
+  const [loginError, setLoginError] = useState('');
+  const [isLoggedIn, setIsLoggedIn] = useState(false);
+
+  // --- APP STATES (Default Clean Slate) ---
+  const [worksheets, setWorksheets] = useState([]);
+  const [currentWorksheet, setCurrentWorksheet] = useState({
+    id: 'draft-' + Date.now(),
+    title: '', 
+    schoolName: '', 
+    subject: 'Ilmu Pengetahuan Alam (IPA)',
+    grade: 'SMP - Kelas VIII / Ganjil',
+    topic: '', 
+    timeAllocation: '2 x 40 Menit',
+    learningObjectives: [],
+    instructions: [],
+    materialsSummary: '',
+    questions: [],
+    difficulty: 'sedang',
+    learningModel: 'merdeka',
+    numMc: 5,
+    numEssay: 2
+  });
+
+  // Toggle states for custom overrides
+  const [isCustomSubject, setIsCustomSubject] = useState(false);
+  const [isCustomGrade, setIsCustomGrade] = useState(false);
+  const [isCustomTime, setIsCustomTime] = useState(false);
+
+  // --- AI GENERATION LOADING STATES ---
+  const [isGeneratingTitle, setIsGeneratingTitle] = useState(false);
+  const [isGeneratingTopic, setIsGeneratingTopic] = useState(false);
+  const [isGeneratingObjectives, setIsGeneratingObjectives] = useState(false);
+  const [isGeneratingInstructions, setIsGeneratingInstructions] = useState(false);
+  const [isGeneratingMaterials, setIsGeneratingMaterials] = useState(false);
+  const [isGeneratingQuestions, setIsGeneratingQuestions] = useState(false);
+
+  const [activeTab, setActiveTab] = useState('editor'); // 'editor' | 'library'
+  const [notification, setNotification] = useState(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [deleteCandidateId, setDeleteCandidateId] = useState(null);
+
+  // Auto-detect isCustom when a worksheet is loaded or initialized
+  useEffect(() => {
+    if (currentWorksheet) {
+      setIsCustomSubject(!subjectPresets.includes(currentWorksheet.subject));
+      setIsCustomGrade(!gradePresets.includes(currentWorksheet.grade));
+      setIsCustomTime(!timePresets.includes(currentWorksheet.timeAllocation));
+    }
+  }, [currentWorksheet.id]);
+
+  // --- FETCH WRAPPER WITH RETRY ---
+  const fetchWithRetry = async (url, options, retries = 5, delay = 1000) => {
+    try {
+      const response = await fetch(url, options);
+      if (!response.ok) {
+        throw new Error(`HTTP status ${response.status}`);
+      }
+      return await response.json();
+    } catch (error) {
+      if (retries > 0) {
+        await new Promise(resolve => setTimeout(resolve, delay));
+        return fetchWithRetry(url, options, retries - 1, delay * 2);
+      }
+      throw error;
+    }
+  };
+
+  // --- FIREBASE ANONYMOUS AUTH ---
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (error) {
+        console.error("Auth error:", error);
+      }
+    };
+    initAuth();
+
+    const unsubscribe = onAuthStateChanged(auth, (usr) => {
+      if (usr) {
+        setUser(usr);
+      }
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // --- FIREBASE FIRESTORE SYNC ---
+  useEffect(() => {
+    if (!user) return;
+
+    const collectionRef = collection(db, 'artifacts', appId, 'users', user.uid, 'worksheets');
+    
+    const unsubscribe = onSnapshot(collectionRef, (snapshot) => {
+      const docs = [];
+      snapshot.forEach((doc) => {
+        docs.push({ id: doc.id, ...doc.data() });
+      });
+      setWorksheets(docs);
+    }, (error) => {
+      console.error("Error fetching worksheets:", error);
+      showNotification("Gagal menyinkronkan data dengan cloud.", "error");
+    });
+
+    return () => unsubscribe();
+  }, [user]);
+
+  // --- NOTIFICATION BANNER DISPATCHER ---
+  const showNotification = (message, type = 'success') => {
+    setNotification({ message, type });
+    setTimeout(() => {
+      setNotification(null);
+    }, 4000);
+  };
+
+  // --- AUTHENTICATION ENTRANCE ---
+  const handleLogin = (e) => {
+    e.preventDefault();
+    if (!loginForm.name || !loginForm.email) {
+      setLoginError('Mohon isi nama dan email Anda.');
+      return;
+    }
+    if (loginForm.accessCode !== 'LKPDAI26') {
+      setLoginError('Kode akses salah! Silakan coba lagi.');
+      return;
+    }
+    setIsLoggedIn(true);
+    showNotification(`Selamat datang kembali, Guru ${loginForm.name}!`);
+  };
+
+  // --- PERSIST DRAFT TO CLOUD ---
+  const saveWorksheet = async (sheetToSave = currentWorksheet) => {
+    if (!user) {
+      showNotification("Anda tidak terautentikasi.", "error");
+      return;
+    }
+    try {
+      const docRef = doc(db, 'artifacts', appId, 'users', user.uid, 'worksheets', sheetToSave.id);
+      await setDoc(docRef, {
+        ...sheetToSave,
+        updatedAt: Date.now()
+      });
+      showNotification("LKPD Berhasil Disimpan ke Cloud!");
+    } catch (err) {
+      console.error(err);
+      showNotification("Gagal menyimpan LKPD.", "error");
+    }
+  };
+
+  // --- AI: GENERATING THEMATIC TOPIC ---
+  const handleGenerateTopicAI = async () => {
+    if (!currentWorksheet.subject) {
+      showNotification("Silakan pilih atau ketik mata pelajaran terlebih dahulu.", "error");
+      return;
+    }
+
+    setIsGeneratingTopic(true);
+    showNotification("AI sedang menganalisis kurikulum untuk draf topik...", "info");
+
+    const apiKey = ""; 
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+
+    const systemPrompt = `Anda adalah asisten kurikulum nasional pendidikan Indonesia profesional. Tugas Anda adalah memberikan SATU nama topik/tema materi pembelajaran spesifik yang paling relevan untuk mata pelajaran dan jenjang yang diminta. Output harus berupa teks biasa yang singkat (maksimal 3-6 kata), tanpa tanda petik, tanpa kalimat pembuka, dan tanpa markdown.`;
+
+    const payload = {
+      contents: [{
+        parts: [{
+          text: `Berikan satu topik materi ajar spesifik untuk Mata Pelajaran: "${currentWorksheet.subject}" dan Tingkat Kelas: "${currentWorksheet.grade}".`
+        }]
+      }],
+      systemInstruction: {
+        parts: [{ text: systemPrompt }]
+      }
+    };
+
+    try {
+      const data = await fetchWithRetry(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+
+      const topicText = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+      if (!topicText) throw new Error("Output AI kosong.");
+
+      handleFieldChange('topic', topicText);
+      showNotification(`Sukses! Topik diisi otomatis: "${topicText}"`);
+    } catch (error) {
+      console.error(error);
+      showNotification("Gagal menyusun topik dengan AI.", "error");
+    } finally {
+      setIsGeneratingTopic(false);
+    }
+  };
+
+  // --- AI: GENERATING CREATIVE TITLE ---
+  const handleGenerateTitleAI = async () => {
+    if (!currentWorksheet.subject) {
+      showNotification("Silakan tentukan mata pelajaran terlebih dahulu.", "error");
+      return;
+    }
+
+    setIsGeneratingTitle(true);
+    showNotification("AI sedang memformulasikan judul menarik...", "info");
+
+    const apiKey = ""; 
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+
+    const systemPrompt = `Anda adalah asisten pendidikan kreatif profesional di Indonesia. Tugas Anda adalah menciptakan SATU judul LKPD yang unik, memotivasi, dan menarik minat belajar siswa berdasarkan mata pelajaran, kelas, dan topik yang ditentukan. Output HANYA berupa judul tersebut (maksimal 4-8 kata), tanpa tanda petik, tanpa format markdown, dan tanpa penjelas lainnya.`;
+
+    const payload = {
+      contents: [{
+        parts: [{
+          text: `Buat judul kreatif LKPD untuk:\nMata Pelajaran: "${currentWorksheet.subject}"\nTingkat Kelas: "${currentWorksheet.grade}"\nTopik Utama: "${currentWorksheet.topic || 'Umum'}".`
+        }]
+      }],
+      systemInstruction: {
+        parts: [{ text: systemPrompt }]
+      }
+    };
+
+    try {
+      const data = await fetchWithRetry(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+
+      const titleText = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+      if (!titleText) throw new Error("Output AI kosong.");
+
+      handleFieldChange('title', titleText);
+      showNotification(`Sukses! Judul diisi otomatis: "${titleText}"`);
+    } catch (error) {
+      console.error(error);
+      showNotification("Gagal merancang judul dengan AI.", "error");
+    } finally {
+      setIsGeneratingTitle(false);
+    }
+  };
+
+  // --- AI: GENERATING LEARNING OBJECTIVES (TUJUAN PEMBELAJARAN) ---
+  const handleGenerateObjectivesAI = async () => {
+    if (!currentWorksheet.topic) {
+      showNotification("Silakan tentukan topik materi terlebih dahulu.", "error");
+      return;
+    }
+
+    setIsGeneratingObjectives(true);
+    showNotification("AI sedang menyusun Tujuan Pembelajaran...", "info");
+
+    const apiKey = "";
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+
+    const systemPrompt = `Anda adalah pakar kurikulum nasional Indonesia (Kurikulum Merdeka). Tugas Anda adalah membuat 2 hingga 4 Tujuan Pembelajaran (TP) yang logis, terukur, menggunakan kata kerja operasional (KKO) Taksonomi Bloom, dan sesuai tingkat pemahaman siswa. Output wajib berformat JSON murni berupa array of string tanpa format markdown atau petik tiga (\`\`\`). Contoh: ["Siswa dapat menyebutkan...", "Siswa mampu menguraikan..."]`;
+
+    const payload = {
+      contents: [{
+        parts: [{
+          text: `Buatkan daftar tujuan pembelajaran terukur untuk:\nMata Pelajaran: "${currentWorksheet.subject}"\nJenjang Kelas: "${currentWorksheet.grade}"\nTopik Materi: "${currentWorksheet.topic}"`
+        }]
+      }],
+      systemInstruction: {
+        parts: [{ text: systemPrompt }]
+      },
+      generationConfig: {
+        responseMimeType: "application/json"
+      }
+    };
+
+    try {
+      const data = await fetchWithRetry(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+
+      const responseText = data.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (!responseText) throw new Error("Output kosong.");
+
+      const parsedArray = JSON.parse(responseText);
+      if (Array.isArray(parsedArray)) {
+        handleFieldChange('learningObjectives', parsedArray);
+        showNotification("Sukses menyusun Tujuan Pembelajaran!");
+      }
+    } catch (error) {
+      console.error(error);
+      showNotification("Gagal menyusun Tujuan Pembelajaran dengan AI.", "error");
+    } finally {
+      setIsGeneratingObjectives(false);
+    }
+  };
+
+  // --- AI: GENERATING LEARNING INSTRUCTIONS (PETUNJUK) ---
+  const handleGenerateInstructionsAI = async () => {
+    setIsGeneratingInstructions(true);
+    showNotification("AI sedang merumuskan petunjuk belajar efektif...", "info");
+
+    const apiKey = "";
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+
+    const systemPrompt = `Anda adalah guru pengembang bahan ajar kreatif. Susunlah 3-4 instruksi pengerjaan LKPD yang sistematis, mendidik, dan ramah terhadap siswa sesuai jenjang yang dipilih. Output wajib berformat JSON murni berupa array of string tanpa pembungkus markdown. Contoh: ["Bacalah petunjuk...", "Kerjakan dengan teliti..."]`;
+
+    const payload = {
+      contents: [{
+        parts: [{
+          text: `Buatkan instruksi pengerjaan LKPD untuk:\nMata Pelajaran: "${currentWorksheet.subject}"\nJenjang Kelas: "${currentWorksheet.grade}"\nTopik Materi: "${currentWorksheet.topic || 'Umum'}"`
+        }]
+      }],
+      systemInstruction: {
+        parts: [{ text: systemPrompt }]
+      },
+      generationConfig: {
+        responseMimeType: "application/json"
+      }
+    };
+
+    try {
+      const data = await fetchWithRetry(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+
+      const responseText = data.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (!responseText) throw new Error("Output kosong.");
+
+      const parsedArray = JSON.parse(responseText);
+      if (Array.isArray(parsedArray)) {
+        handleFieldChange('instructions', parsedArray);
+        showNotification("Sukses merancang petunjuk belajar!");
+      }
+    } catch (error) {
+      console.error(error);
+      showNotification("Gagal merancang petunjuk dengan AI.", "error");
+    } finally {
+      setIsGeneratingInstructions(false);
+    }
+  };
+
+  // --- AI: GENERATING MATERIAL SUMMARY (RINGKASAN MATERI) ---
+  const handleGenerateMaterialsAI = async () => {
+    if (!currentWorksheet.topic) {
+      showNotification("Silakan tentukan topik materi terlebih dahulu.", "error");
+      return;
+    }
+
+    setIsGeneratingMaterials(true);
+    showNotification("AI sedang menyusun ringkasan materi bermutu...", "info");
+
+    const apiKey = "";
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+
+    const systemPrompt = `Anda adalah pendidik teladan Kurikulum Merdeka Indonesia. Susunlah ringkasan materi ajar yang padat, kaya informasi esensial, mudah dipahami siswa kelas tersebut, serta menarik. Gunakan gaya bahasa yang ramah berkisar antara 150-250 kata. Output langsung berupa teks paragraf ringkasan materi, tanpa pembungkus JSON atau markdown.`;
+
+    const payload = {
+      contents: [{
+        parts: [{
+          text: `Buatkan ringkasan materi yang matang untuk:\nMata Pelajaran: "${currentWorksheet.subject}"\nJenjang Kelas: "${currentWorksheet.grade}"\nTopik Pembelajaran: "${currentWorksheet.topic}"`
+        }]
+      }],
+      systemInstruction: {
+        parts: [{ text: systemPrompt }]
+      }
+    };
+
+    try {
+      const data = await fetchWithRetry(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+
+      const responseText = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+      if (!responseText) throw new Error("Output AI kosong.");
+
+      handleFieldChange('materialsSummary', responseText);
+      showNotification("Sukses menyusun ringkasan materi ajar!");
+    } catch (error) {
+      console.error(error);
+      showNotification("Gagal menyusun materi dengan AI.", "error");
+    } finally {
+      setIsGeneratingMaterials(false);
+    }
+  };
+
+  // --- AI: GENERATING QUESTIONS (MAIN ACTION - "GENERATE LKPD") ---
+  const handleGenerateQuestionsAI = async () => {
+    if (!currentWorksheet.topic) {
+      showNotification("Mohon tentukan topik materi sebelum membuat soal.", "error");
+      return;
+    }
+    if (currentWorksheet.numMc === 0 && currentWorksheet.numEssay === 0) {
+      showNotification("Tentukan jumlah soal yang ingin dibuat minimal 1 soal.", "error");
+      return;
+    }
+
+    setIsGeneratingQuestions(true);
+    showNotification("AI sedang merumuskan butir-butir soal evaluasi khusus...", "info");
+
+    const apiKey = ""; 
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+
+    const modelLabel = learningModelPresets.find(m => m.id === currentWorksheet.learningModel)?.label || "Kurikulum Merdeka";
+
+    const systemPrompt = `Anda adalah pakar evaluasi pendidikan Indonesia. Tugas Anda adalah menyusun butir soal ujian/LKPD yang relevan dengan parameter yang dikirimkan.
+    Penting: Buatlah persis ${currentWorksheet.numMc} soal pilihan ganda dan ${currentWorksheet.numEssay} soal essay/uraian.
+    
+    Kriteria Soal:
+    - Pendekatan / Model Pembelajaran: ${modelLabel}
+    - Tingkat Kesulitan: ${currentWorksheet.difficulty.toUpperCase()}
+    - Keaslian materi dan bahasa disesuaikan dengan tingkat usia siswa.
+
+    Format output harus murni berupa array objek JSON dari pertanyaan mengikuti skema ini, tanpa dibungkus format markdown:
+    [
+      {
+        "id": "soal_unik_id",
+        "type": "pilihan_ganda",
+        "questionText": "Teks pertanyaan...",
+        "options": ["A. ...", "B. ...", "C. ...", "D. ..."],
+        "correctAnswer": "Opsi yang benar"
+      },
+      {
+        "id": "soal_unik_id_2",
+        "type": "essay",
+        "questionText": "Teks pertanyaan uraian...",
+        "options": [],
+        "correctAnswer": ""
+      }
+    ]`;
+
+    const payload = {
+      contents: [{
+        parts: [{
+          text: `Mata Pelajaran: "${currentWorksheet.subject}"
+Jenjang Kelas: "${currentWorksheet.grade}"
+Topik Utama: "${currentWorksheet.topic}"
+Tujuan Pembelajaran: ${JSON.stringify(currentWorksheet.learningObjectives)}
+Ringkasan Materi: "${currentWorksheet.materialsSummary || 'Materi Umum'}"`
+        }]
+      }],
+      systemInstruction: {
+        parts: [{ text: systemPrompt }]
+      },
+      generationConfig: {
+        responseMimeType: "application/json"
+      }
+    };
+
+    try {
+      const data = await fetchWithRetry(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+
+      const responseText = data.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (!responseText) throw new Error("Output kosong.");
+
+      const parsedQuestions = JSON.parse(responseText);
+      if (Array.isArray(parsedQuestions)) {
+        const formattedQuestions = parsedQuestions.map((q, idx) => ({
+          ...q,
+          id: q.id || `q-${Date.now()}-${idx}`
+        }));
+
+        const updatedWorksheet = {
+          ...currentWorksheet,
+          questions: formattedQuestions
+        };
+
+        setCurrentWorksheet(updatedWorksheet);
+        showNotification("Sukses! Soal-soal LKPD berhasil dirumuskan secara adaptif.");
+        saveWorksheet(updatedWorksheet);
+      }
+    } catch (error) {
+      console.error(error);
+      showNotification("Gagal merumuskan soal dengan AI. Periksa parameter Anda.", "error");
+    } finally {
+      setIsGeneratingQuestions(false);
+    }
+  };
+
+  // --- STATE MUTATORS ---
+  const handleFieldChange = (field, value) => {
+    setCurrentWorksheet(prev => ({
+      ...prev,
+      [field]: value
+    }));
+  };
+
+  const handleArrayChange = (field, index, value) => {
+    setCurrentWorksheet(prev => {
+      const updatedArray = [...prev[field]];
+      updatedArray[index] = value;
+      return { ...prev, [field]: updatedArray };
+    });
+  };
+
+  const addArrayItem = (field) => {
+    setCurrentWorksheet(prev => ({
+      ...prev,
+      [field]: [...prev[field], '']
+    }));
+  };
+
+  const removeArrayItem = (field, index) => {
+    setCurrentWorksheet(prev => ({
+      ...prev,
+      [field]: prev[field].filter((_, i) => i !== index)
+    }));
+  };
+
+  const handleQuestionChange = (qIndex, field, value) => {
+    setCurrentWorksheet(prev => {
+      const updatedQuestions = [...prev.questions];
+      updatedQuestions[qIndex] = {
+        ...updatedQuestions[qIndex],
+        [field]: value
+      };
+      return { ...prev, questions: updatedQuestions };
+    });
+  };
+
+  const handleOptionChange = (qIndex, oIndex, value) => {
+    setCurrentWorksheet(prev => {
+      const updatedQuestions = [...prev.questions];
+      const updatedOptions = [...updatedQuestions[qIndex].options];
+      updatedOptions[oIndex] = value;
+      updatedQuestions[qIndex] = {
+        ...updatedQuestions[qIndex],
+        options: updatedOptions
+      };
+      return { ...prev, questions: updatedQuestions };
+    });
+  };
+
+  const addQuestion = (type) => {
+    const newQ = {
+      id: 'q-' + Date.now(),
+      type: type,
+      questionText: 'Tuliskan pertanyaan baru di sini...',
+      options: type === 'pilihan_ganda' ? ['A. ', 'B. ', 'C. ', 'D. '] : [],
+      correctAnswer: ''
+    };
+    setCurrentWorksheet(prev => ({
+      ...prev,
+      questions: [...prev.questions, newQ]
+    }));
+  };
+
+  const removeQuestion = (qIndex) => {
+    setCurrentWorksheet(prev => ({
+      ...prev,
+      questions: prev.questions.filter((_, idx) => idx !== qIndex)
+    }));
+  };
+
+  // --- DELETE CANDIDATE CONFIRMATION ---
+  const initiateDelete = (id, e) => {
+    e.stopPropagation();
+    setDeleteCandidateId(id);
+  };
+
+  const confirmDelete = async () => {
+    if (!deleteCandidateId) return;
+    try {
+      const docRef = doc(db, 'artifacts', appId, 'users', user.uid, 'worksheets', deleteCandidateId);
+      await deleteDoc(docRef);
+      showNotification("LKPD telah berhasil dihapus dari cloud.");
+      if (currentWorksheet.id === deleteCandidateId) {
+        setCurrentWorksheet({
+          id: 'draft-' + Date.now(),
+          title: '',
+          schoolName: '',
+          subject: 'Mata Pelajaran',
+          grade: 'Kelas',
+          topic: '',
+          timeAllocation: '2 JP',
+          learningObjectives: [],
+          instructions: [],
+          materialsSummary: '',
+          questions: [],
+          difficulty: 'sedang',
+          learningModel: 'merdeka',
+          numMc: 5,
+          numEssay: 2
+        });
+      }
+    } catch (err) {
+      console.error(err);
+      showNotification("Gagal menghapus.", "error");
+    } finally {
+      setDeleteCandidateId(null);
+    }
+  };
+
+  const handlePrint = () => {
+    window.print();
+  };
+
+  if (!isLoggedIn) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-4 relative overflow-hidden font-sans">
+        {/* Neon Orbs in Background for Blurmorphism Effect */}
+        <div className="absolute top-1/4 left-1/4 w-96 h-96 bg-blue-600/20 rounded-full blur-[120px] pointer-events-none"></div>
+        <div className="absolute bottom-1/4 right-1/4 w-96 h-96 bg-cyan-600/10 rounded-full blur-[150px] pointer-events-none"></div>
+        
+        <div className="w-full max-w-md bg-slate-900/60 backdrop-blur-xl border border-slate-800 rounded-2xl p-8 shadow-2xl relative z-10">
+          <div className="text-center mb-8">
+            <div className="inline-flex items-center justify-center p-3 bg-blue-600/20 text-blue-400 rounded-xl mb-4 border border-blue-500/30">
+              <svg className="w-8 h-8" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253" />
+              </svg>
+            </div>
+            <h1 className="text-2xl font-bold tracking-tight bg-gradient-to-r from-blue-400 to-cyan-400 bg-clip-text text-transparent">
+              Platform LKPD AI Guru
+            </h1>
+            <p className="text-sm text-slate-400 mt-2">
+              Asisten pembuatan modul & lembar kerja peserta didik otomatis.
+            </p>
+          </div>
+
+          <form onSubmit={handleLogin} className="space-y-5">
+            <div>
+              <label className="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-2">Nama Lengkap Guru</label>
+              <input 
+                type="text" 
+                placeholder="Contoh: Ibu Rina, S.Pd."
+                required
+                className="w-full bg-slate-950/80 border border-slate-800 rounded-xl px-4 py-3 text-slate-100 placeholder-slate-600 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition-all"
+                value={loginForm.name}
+                onChange={(e) => setLoginForm({ ...loginForm, name: e.target.value })}
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-2">Email Aktif</label>
+              <input 
+                type="email" 
+                placeholder="rina.guru@sekolah.sch.id"
+                required
+                className="w-full bg-slate-950/80 border border-slate-800 rounded-xl px-4 py-3 text-slate-100 placeholder-slate-600 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition-all"
+                value={loginForm.email}
+                onChange={(e) => setLoginForm({ ...loginForm, email: e.target.value })}
+              />
+            </div>
+
+            <div>
+              <div className="flex justify-between items-center mb-2">
+                <label className="block text-xs font-semibold text-slate-400 uppercase tracking-wider">Kode Akses Khusus</label>
+              </div>
+              <input 
+                type="password" 
+                placeholder="Masukkan sandi akses khusus"
+                required
+                className="w-full bg-slate-950/80 border border-slate-800 rounded-xl px-4 py-3 text-slate-100 placeholder-slate-600 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition-all text-center tracking-widest font-mono font-bold"
+                value={loginForm.accessCode}
+                onChange={(e) => setLoginForm({ ...loginForm, accessCode: e.target.value })}
+              />
+            </div>
+
+            {loginError && (
+              <div className="p-3 bg-red-950/50 border border-red-900/60 rounded-xl text-xs text-red-400 flex items-center space-x-2">
+                <svg className="w-5 h-5 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
+                </svg>
+                <span>{loginError}</span>
+              </div>
+            )}
+
+            <button 
+              type="submit"
+              className="w-full bg-gradient-to-r from-blue-600 to-cyan-500 hover:from-blue-500 hover:to-cyan-400 text-white font-medium py-3 rounded-xl shadow-lg shadow-blue-950/40 transform hover:-translate-y-0.5 transition-all duration-200"
+            >
+              Masuk ke Dashboard Guru
+            </button>
+          </form>
+
+          <div className="mt-8 text-center text-xs text-slate-500 border-t border-slate-800/80 pt-5">
+            Membantu pendidik Indonesia merancang bahan ajar adaptif 2026.
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans relative">
+      {/* Background Orbs */}
+      <div className="absolute top-0 right-1/4 w-[500px] h-[500px] bg-blue-900/10 rounded-full blur-[150px] pointer-events-none print:hidden"></div>
+      <div className="absolute bottom-10 left-1/4 w-[400px] h-[400px] bg-cyan-900/10 rounded-full blur-[130px] pointer-events-none print:hidden"></div>
+
+      {/* Header Bar */}
+      <header className="border-b border-slate-800/80 bg-slate-900/40 backdrop-blur-md px-6 py-4 flex items-center justify-between sticky top-0 z-40 print:hidden">
+        <div className="flex items-center space-x-3">
+          <div className="p-2 bg-blue-600/20 text-blue-400 rounded-lg border border-blue-500/20">
+            <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253" />
+            </svg>
+          </div>
+          <div>
+            <h1 className="font-bold text-lg bg-gradient-to-r from-blue-400 to-cyan-300 bg-clip-text text-transparent">LKPDAI Creator</h1>
+            <p className="text-[11px] text-slate-400">Guru: <span className="text-slate-200 font-medium">{loginForm.name}</span> ({loginForm.email})</p>
+          </div>
+        </div>
+
+        {/* Global Controls */}
+        <div className="flex items-center space-x-3">
+          <button 
+            onClick={() => setActiveTab('editor')}
+            className={`px-4 py-2 rounded-xl text-sm font-medium transition-all duration-200 flex items-center space-x-2 ${activeTab === 'editor' ? 'bg-blue-600 text-white shadow-lg shadow-blue-900/30' : 'bg-slate-900/80 text-slate-400 hover:text-slate-200 border border-slate-800'}`}
+          >
+            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
+            </svg>
+            <span>Editor LKPD</span>
+          </button>
+
+          <button 
+            onClick={() => setActiveTab('library')}
+            className={`px-4 py-2 rounded-xl text-sm font-medium transition-all duration-200 flex items-center space-x-2 ${activeTab === 'library' ? 'bg-blue-600 text-white shadow-lg shadow-blue-900/30' : 'bg-slate-900/80 text-slate-400 hover:text-slate-200 border border-slate-800'}`}
+          >
+            <svg className="w-4 h-4" fill="none" stroke="currentColo
